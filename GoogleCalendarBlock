@@ -130,6 +130,9 @@ function processCalendarEvents() {
           );
 
           event.deleteEvent();
+          console.log("DELETED AUTOMATED EVENT: " + expectedTitle + " | " + eventId);
+        } else {
+          console.log("TRACKED HOLD NOT FOUND OR TITLE MISMATCH: " + expectedTitle + " | " + eventId);
         }
 
       } catch (error) {
@@ -172,6 +175,17 @@ function processCalendarEvents() {
 
         if (id === meeting.getId()) return false;
         if (existing.isAllDayEvent()) return false;
+
+        // A meeting the user has declined should not block a hold.
+        // If RSVP status cannot be read, fail safely and keep it as a conflict.
+        try {
+          if (existing.getMyStatus() === CalendarApp.GuestStatus.NO) {
+            console.log("IGNORING DECLINED EVENT AS CONFLICT: " + existing.getTitle());
+            return false;
+          }
+        } catch (statusError) {
+          console.log("Could not read RSVP status; treating as conflict: " + existing.getTitle());
+        }
 
         const existingStart = existing.getStartTime().getTime();
         const existingEnd = existing.getEndTime().getTime();
@@ -267,9 +281,11 @@ function processCalendarEvents() {
     );
 
     const reconciliationMap = new Map();
+    const reconciliationById = new Map();
 
     reconciliationEvents.forEach(event => {
       reconciliationMap.set(getSourceKey(event), event);
+      reconciliationById.set(event.getId(), event);
     });
 
     const upcomingEvents = calendar.getEvents(
@@ -291,41 +307,55 @@ function processCalendarEvents() {
 
     const activeRecords = {};
 
+    console.log("TRACKING RECORDS TO RECONCILE: " + Object.keys(trackedRecords).length);
+
     Object.keys(trackedRecords).forEach(sourceKey => {
       const record = trackedRecords[sourceKey];
 
-      // First look in the normal reconciliation window.
-      let sourceMeeting = reconciliationMap.get(sourceKey);
+      console.log("RECONCILING SOURCE: " + sourceKey + " | Source ID: " + record.sourceId);
 
-      // If not found, look up the original meeting directly.
-      // This catches records whose meetings have moved
-      // outside the 30-day search window.
+      // Exact key catches an unchanged event. The ID index catches a
+      // one-time meeting that was moved (its start time changes the key).
+      let sourceMeeting = reconciliationMap.get(sourceKey);
+      if (!sourceMeeting && record.sourceId) {
+        sourceMeeting = reconciliationById.get(record.sourceId) || null;
+      }
+
+      // If it is not in the scan, try direct lookup so a meeting moved
+      // beyond the 30-day scan window can still be found. CalendarApp may
+      // occasionally return a stale object after deletion, so when the
+      // saved start was in the scanned range, a direct result with the SAME
+      // saved start is not enough to override the scan's absence.
+      const savedStart = Number(record.sourceStart);
+      const wasInsideScannedRange =
+        savedStart >= reconciliationStart.getTime() &&
+        savedStart <= endSearch.getTime();
+
       if (!sourceMeeting) {
         const lookup = getSourceMeetingById(record.sourceId);
 
         if (lookup.lookupFailed) {
-          // Do not delete a record just because Google
-          // temporarily failed to retrieve the meeting.
           lookupErrors++;
-
-          console.log(
-            "KEEPING TRACKING RECORD - Source lookup failed: " +
-            sourceKey
-          );
-
+          console.log("KEEPING TRACKING RECORD - Source lookup failed: " + sourceKey);
           return;
         }
 
         sourceMeeting = lookup.event;
+
+        if (
+          sourceMeeting &&
+          wasInsideScannedRange &&
+          sourceMeeting.getStartTime().getTime() === savedStart
+        ) {
+          console.log("DIRECT LOOKUP RETURNED OLD START AFTER SCAN MISS; TREATING AS DELETED: " + sourceKey);
+          sourceMeeting = null;
+        }
       }
 
-      // Original meeting genuinely no longer exists.
+      // Original meeting is absent from the authoritative calendar scan
+      // and could not be confirmed as moved to a different start time.
       if (!sourceMeeting) {
-        console.log(
-          "ORIGINAL MEETING MISSING OR DELETED: " +
-          sourceKey
-        );
-
+        console.log("ORIGINAL MEETING DELETED / NOT FOUND IN SCAN: " + sourceKey);
         deleteTrackedBlocks(record);
         properties.deleteProperty(record.propertyKey);
         deletedRecords++;
@@ -623,7 +653,7 @@ function processCalendarEvents() {
     console.log("CALENDAR AUTOMATION COMPLETE");
     console.log("Meeting Prep created: " + prepCreated);
     console.log("Notes created: " + notesCreated);
-    console.log("Tracking records cleaned: " + deletedRecords);
+    console.log("Deleted meetings / stale records cleaned: " + deletedRecords);
     console.log("Malformed records deleted: " + malformedRecordsDeleted);
     console.log("Source lookup errors: " + lookupErrors);
     console.log("Meetings skipped: " + skipped);
